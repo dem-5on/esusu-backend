@@ -9,6 +9,11 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+
+class TokenExpiredError(Exception):
+    """Raised when a token is otherwise valid but past its exp claim."""
+
+
 # ---------------------------------------------------------------------------
 # JWKS client — caches the public keys from Supabase for ES256 verification.
 # PyJWKClient handles caching + refresh automatically.
@@ -72,13 +77,9 @@ def verify_supabase_token(token: str) -> Dict[str, Any]:
         logger.info("[verify_token] OK — user_id=%s alg=%s", user_id, alg)
         return {"sub": user_id, "email": email}
 
-    except jwt.ExpiredSignatureError:
+    except jwt.ExpiredSignatureError as exc:
         logger.info("[verify_token] token expired")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session expired. Please log in again.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise TokenExpiredError("Session expired. Please log in again.") from exc
 
     except jwt.InvalidAudienceError:
         logger.warning("[verify_token] invalid audience")

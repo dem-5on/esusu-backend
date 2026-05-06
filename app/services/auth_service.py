@@ -317,6 +317,27 @@ def login_user(supabase_anon, email: str, password: str) -> Tuple[AuthUser, str,
     return auth_user, session.access_token, session.refresh_token
 
 
+def refresh_user_session(supabase_anon, refresh_token: str) -> Tuple[str, str]:
+    """
+    Exchange a refresh token for a fresh access/refresh token pair.
+
+    Raises: ValueError with a user-facing message when refresh fails.
+    """
+    try:
+        response = supabase_anon.auth.refresh_session(refresh_token)
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "refresh" in msg or "session" in msg or "expired" in msg or "invalid" in msg:
+            raise ValueError("Session expired. Please log in again.") from exc
+        raise
+
+    session = response.session
+    if not session or not session.access_token or not session.refresh_token:
+        raise ValueError("Session expired. Please log in again.")
+
+    return session.access_token, session.refresh_token
+
+
 # ---------------------------------------------------------------------------
 # Google OAuth helpers
 # ---------------------------------------------------------------------------

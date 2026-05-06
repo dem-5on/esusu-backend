@@ -41,6 +41,7 @@ class LoginResponse(BaseModel):
 
 class SessionRequest(BaseModel):
     access_token: str
+    refresh_token: Optional[str] = None
 
 # ---------------------------------------------------------------------------
 # OTP

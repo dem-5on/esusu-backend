@@ -2,8 +2,9 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks, status, Depends, 
 import logging
 from supabase import create_client, Client
 from app.core.config import settings
+from app.core.auth_session import clear_auth_cookies, set_auth_cookies
 from app.core.dependencies import get_current_user_payload
-from app.core.security import verify_supabase_token
+from app.core.security import TokenExpiredError, verify_supabase_token
 from app.core.limiter import limiter
 from app.db.session import get_pool
 from app.services import auth_service
@@ -21,11 +22,6 @@ import httpx
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-# True when running locally (http://localhost) — cookies must NOT be secure
-# because the browser only sends secure cookies over HTTPS.
-is_dev = settings.APP_ENV == "development"
-
 
 # ---------------------------------------------------------------------------
 # Supabase clients
@@ -75,18 +71,8 @@ async def login(request: Request, body: LoginRequest, response: Response):
     try:
         supabase_anon = get_supabase_anon()
         user, access_token, refresh_token = auth_service.login_user(supabase_anon, body.email, body.password)
-        
-        # Set HttpOnly cookie
-        response.set_cookie(
-            key="access_token",
-            value=access_token,
-            httponly=True,
-            secure=not is_dev,   # False on localhost, True in production
-            samesite="lax",
-            path="/",            # MUST be "/" so the cookie is sent to ALL routes
-            max_age=7 * 24 * 60 * 60  # 7 days
-        )
-        
+
+        set_auth_cookies(response, access_token, refresh_token)
         return LoginResponse(user=user)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
@@ -245,7 +231,7 @@ async def delete_my_account(response: Response, payload: dict = Depends(get_curr
     try:
         pool = await get_pool()
         await auth_service.delete_user_account(pool, user_id)
-        response.delete_cookie("access_token", path="/")
+        clear_auth_cookies(response)
         return {"success": True, "message": "Account deleted successfully."}
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
@@ -259,25 +245,19 @@ async def delete_my_account(response: Response, payload: dict = Depends(get_curr
 @router.post("/session", status_code=status.HTTP_200_OK)
 async def set_session(body: SessionRequest, response: Response):
     """
-    Receives the access_token from the frontend OAuth callback
-    and sets it as an HttpOnly cookie.
+    Receives the access token pair from the frontend OAuth callback
+    and stores it in HttpOnly cookies.
     """
     try:
         verify_supabase_token(body.access_token)
+    except TokenExpiredError as e:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
     except HTTPException:
         raise
         
-    response.set_cookie(
-        key="access_token",
-        value=body.access_token,
-        httponly=True,
-        secure=not is_dev,   # False on localhost, True in production
-        samesite="lax",
-        path="/",            # MUST be "/" so the cookie is sent to ALL routes
-        max_age=30 * 24 * 60 * 60  # 30 days
-    )
+    set_auth_cookies(response, body.access_token, body.refresh_token)
     return {"success": True}
 
 @router.post("/logout", status_code=status.HTTP_200_OK)
@@ -285,7 +265,7 @@ async def logout(response: Response):
     """
     Clears the HttpOnly access_token cookie.
     """
-    response.delete_cookie("access_token", path="/")
+    clear_auth_cookies(response)
     return {"success": True}
 
 
