@@ -1,0 +1,46 @@
+# Web framework
+fastapi
+uvicorn[standard]
+
+# Rate limiting
+slowapi
+
+# HTML sanitization
+bleach
+
+# Configuration
+pydantic-settings
+python-dotenv
+
+# Database
+sqlalchemy[asyncio]
+asyncpg
+
+# Authentication and security
+python-jose[cryptography]
+passlib[bcrypt]
+PyJWT
+
+# Task queue
+celery
+redis
+
+# HTTP client (external APIs)
+httpx
+
+# Supabase
+supabase
+
+# Email validation
+email-validator
+
+# Blockchain
+web3
+
+# File uploads (KYC documents)
+python-multipart
+pillow
+
+# Testing
+pytest
+pytest-asyncio
