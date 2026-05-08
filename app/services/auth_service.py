@@ -7,6 +7,7 @@ from app.core.config import settings
 from supabase_auth.errors import AuthApiError
 from datetime import datetime, timezone, timedelta
 from app.schemas.auth import RegisterRequest, AuthUser, LoginResponse, RegisterResponse
+from app.services import wallet_service
 
 
 def generate_otp(length: int = 6) -> str:
@@ -159,7 +160,7 @@ async def issue_otp(db_pool, user_id: str) -> dict:
 
     async with db_pool.acquire() as conn:
         await conn.execute(
-            "UPDATE users SET otp_code = $1, otp_expires_at = $2 WHERE id = $3",
+            "UPDATE users SET otp_code = $1, otp_expires_at = $2, otp_phone_number = NULL WHERE id = $3",
             otp,
             expires_at,
             user_id,
@@ -168,6 +169,55 @@ async def issue_otp(db_pool, user_id: str) -> dict:
     await send_sms_otp(phone, otp)
 
     return {"masked_phone": mask_phone(phone)}
+
+
+async def issue_otp_to_phone(db_pool, user_id: str, phone: str) -> dict:
+    """
+    Generate an OTP for the authenticated user and send it to a specific phone
+    number. Used before linking a new MoMo payout number.
+    """
+    logger = logging.getLogger(__name__)
+    normalised_phone = normalise_phone_number(phone)
+    if len(normalised_phone) < 9:
+        raise ValueError("Enter a valid mobile money number.")
+
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT otp_expires_at FROM users WHERE id = $1", user_id
+        )
+
+    if not row:
+        raise ValueError("User not found")
+
+    if row["otp_expires_at"] is not None:
+        expires_at_aware = row["otp_expires_at"].replace(tzinfo=timezone.utc)
+        sent_at_approx = expires_at_aware - timedelta(minutes=30)
+        cooldown_until = sent_at_approx + timedelta(seconds=60)
+        if datetime.now(timezone.utc) < cooldown_until:
+            seconds_left = int((cooldown_until - datetime.now(timezone.utc)).total_seconds())
+            logger.warning(
+                "[issue_otp_to_phone] Rate-limited user %s — %ds remaining in cooldown",
+                user_id, seconds_left,
+            )
+            raise ValueError(
+                f"Please wait {seconds_left} seconds before requesting another code."
+            )
+
+    otp = generate_otp()
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET otp_code = $1, otp_expires_at = $2, otp_phone_number = $3 WHERE id = $4",
+            otp,
+            expires_at,
+            normalised_phone,
+            user_id,
+        )
+
+    await send_sms_otp(normalised_phone, otp)
+
+    return {"masked_phone": mask_phone(normalised_phone)}
 
 
 async def verify_otp(db_pool, supabase_admin, user_id: str, otp_input: str) -> None:
@@ -198,7 +248,7 @@ async def verify_otp(db_pool, supabase_admin, user_id: str, otp_input: str) -> N
     # Clear OTP from DB
     async with db_pool.acquire() as conn:
         await conn.execute(
-            "UPDATE users SET otp_code = NULL, otp_expires_at = NULL WHERE id = $1",
+            "UPDATE users SET otp_code = NULL, otp_expires_at = NULL, otp_phone_number = NULL WHERE id = $1",
             user_id,
         )
 
@@ -206,6 +256,26 @@ async def verify_otp(db_pool, supabase_admin, user_id: str, otp_input: str) -> N
     supabase_admin.auth.admin.update_user_by_id(
         user_id, {"email_confirm": True}
     )
+
+
+async def verify_otp_for_phone(db_pool, supabase_admin, user_id: str, otp_input: str, phone: str) -> None:
+    """
+    Validate an OTP and ensure it was issued for the exact phone number being
+    linked. This prevents a code sent to one number from authorizing another.
+    """
+    normalised_phone = normalise_phone_number(phone)
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT otp_phone_number FROM users WHERE id = $1", user_id
+        )
+
+    if not row:
+        raise ValueError("User not found")
+
+    if row["otp_phone_number"] != normalised_phone:
+        raise ValueError("Please request a new code for this mobile money number.")
+
+    await verify_otp(db_pool, supabase_admin, user_id, otp_input)
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +345,17 @@ async def register_user(
             normalised_phone,
             normalised_whatsapp,
         )
+
+    try:
+        await wallet_service.ensure_user_wallet(db_pool, user_id)
+    except Exception as exc:
+        logging.getLogger(__name__).error(
+            "[register_user] Wallet provisioning failed for user %s: %s",
+            user_id,
+            exc,
+            exc_info=True,
+        )
+        raise
 
     return RegisterResponse(
         message="Account created. Please verify your email to continue.",
@@ -401,6 +482,8 @@ async def complete_google_profile(
             normalised_phone,
             normalised_whatsapp,
         )
+
+    await wallet_service.ensure_user_wallet(db_pool, user_id)
 
     logger.info("[google] Profile upserted for user %s", user_id)
 

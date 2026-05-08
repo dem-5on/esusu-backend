@@ -1,15 +1,13 @@
-from fastapi import APIRouter, HTTPException, Depends, status, UploadFile, File
-from pydantic import BaseModel
-import logging
 import uuid
+import logging
 import mimetypes
-
+from pydantic import BaseModel
+from app.db.session import get_pool
 from app.api.v1.routes.auth import get_supabase_admin
-
-from app.schemas.group import GroupCreate, GroupResponse, GroupUpdate
 from app.services import group_service, invite_service
 from app.core.dependencies import get_current_user_payload
-from app.db.session import get_pool
+from app.schemas.group import GroupCloseActionResponse, GroupCreate, GroupResponse, GroupUpdate
+from fastapi import APIRouter, HTTPException, Depends, status, UploadFile, File
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -100,6 +98,84 @@ async def update_group(
     except Exception as e:
         logger.error("[update_group] Unexpected error: %s", e, exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to update group.")
+
+
+@router.post("/{group_id}/start", response_model=GroupResponse, status_code=status.HTTP_200_OK)
+async def start_group_cycle(
+    group_id: str,
+    user_payload: dict = Depends(get_current_user_payload),
+):
+    """
+    Starts a fully formed group. Only the admin can do this, and all member
+    slots must be filled before the cycle can begin.
+    """
+    pool = await get_pool()
+    user_id = user_payload.get("sub")
+
+    try:
+        group = await group_service.start_group_cycle(pool, group_id, user_id)
+        return group
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.error("[start_group_cycle] Unexpected error: %s", e, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to start group cycle.")
+
+
+@router.post("/{group_id}/close/request", response_model=GroupCloseActionResponse, status_code=status.HTTP_200_OK)
+async def request_group_close(
+    group_id: str,
+    user_payload: dict = Depends(get_current_user_payload),
+):
+    pool = await get_pool()
+    user_id = user_payload.get("sub")
+    try:
+        return await group_service.request_group_close(pool, group_id, user_id)
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.error("[request_group_close] Unexpected error: %s", e, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to request group closure.")
+
+
+@router.post("/{group_id}/close/approve", response_model=GroupCloseActionResponse, status_code=status.HTTP_200_OK)
+async def approve_group_close(
+    group_id: str,
+    user_payload: dict = Depends(get_current_user_payload),
+):
+    pool = await get_pool()
+    user_id = user_payload.get("sub")
+    try:
+        return await group_service.approve_group_close(pool, group_id, user_id)
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.error("[approve_group_close] Unexpected error: %s", e, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to approve group closure.")
+
+
+@router.post("/{group_id}/close/finalize", response_model=GroupCloseActionResponse, status_code=status.HTTP_200_OK)
+async def finalize_group_close(
+    group_id: str,
+    user_payload: dict = Depends(get_current_user_payload),
+):
+    pool = await get_pool()
+    user_id = user_payload.get("sub")
+    try:
+        return await group_service.finalize_group_close(pool, group_id, user_id)
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        logger.error("[finalize_group_close] Unexpected error: %s", e, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to finalize group closure.")
 
 
 # ---------------------------------------------------------------------------

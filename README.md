@@ -69,6 +69,7 @@ Important values:
 - `SUPABASE_JWT_SECRET`
 - `ARKESEL_API_KEY`
 - `ARKESEL_SENDER_ID`
+- `CONTRIBUTION_TRANSACTION_FEE_RATE` for the MoMo contribution debit fee, for example `0.015` for 1.5%.
 
 Notes:
 
@@ -129,6 +130,7 @@ Celery and Redis are included for scheduled and async work such as:
 - notification delivery
 - round processing
 - blockchain event handling
+- gas wallet monitoring
 
 Relevant modules:
 
@@ -137,6 +139,106 @@ Relevant modules:
 - `app/tasks/contribution_tasks.py`
 - `app/tasks/round_tasks.py`
 - `app/tasks/blockchain_listener.py`
+
+Current worker processes:
+
+```bash
+# API
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+# Celo event sync worker
+ENABLE_BLOCKCHAIN_SYNC=true python -m app.tasks.blockchain_listener
+
+# Round deadline worker
+ENABLE_BLOCKCHAIN_SYNC=true python -m app.tasks.round_tasks
+
+# Gas wallet monitor
+ENABLE_BLOCKCHAIN_SYNC=true python -m app.tasks.gas_monitor
+```
+
+Deployment helpers:
+
+- `Procfile` defines `web`, `blockchain-listener`, `round-tasks`, and `gas-monitor` process types.
+- `deploy/systemd/` contains systemd service templates.
+- `deploy/README.md` explains local and production worker setup.
+- `scripts/check_worker_env.py` validates required worker environment variables before deployment.
+
+## VPS Deployment With systemd
+
+Use this when deploying the backend directly on a VPS without Docker or Kubernetes.
+
+1. SSH into the VPS and set up the backend:
+
+```bash
+cd /home/dae/Main/PERSONAL_PROJECTS/esusu/backend
+python3 -m venv env
+source env/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+nano .env
+```
+
+If your VPS path is different, update the `WorkingDirectory`, `EnvironmentFile`, and `ExecStart` paths in:
+
+```text
+deploy/systemd/esusu-api.service
+deploy/systemd/esusu-blockchain-listener.service
+deploy/systemd/esusu-round-tasks.service
+```
+
+2. Fill the required `.env` values:
+
+```bash
+APP_ENV=production
+DATABASE_URL=
+SUPABASE_URL=
+SUPABASE_SERVICE_KEY=
+SUPABASE_ANON_KEY=
+SUPABASE_JWT_SECRET=
+
+ENABLE_BLOCKCHAIN_SYNC=true
+CELO_RPC_URL=
+GROUP_FACTORY_CONTRACT_ADDRESS=
+CGHS_TOKEN_ADDRESS=
+PLATFORM_WALLET_PRIVATE_KEY=
+```
+
+3. Validate worker environment:
+
+```bash
+source env/bin/activate
+python scripts/check_worker_env.py blockchain-listener
+python scripts/check_worker_env.py round-tasks
+```
+
+4. Install and start the services:
+
+```bash
+sudo cp deploy/systemd/esusu-*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now esusu-api
+sudo systemctl enable --now esusu-blockchain-listener
+sudo systemctl enable --now esusu-round-tasks
+sudo systemctl enable --now esusu-gas-monitor
+```
+
+5. Check service status:
+
+```bash
+systemctl status esusu-api
+systemctl status esusu-blockchain-listener
+systemctl status esusu-round-tasks
+systemctl status esusu-gas-monitor
+```
+
+6. View logs:
+
+```bash
+journalctl -u esusu-api -f
+journalctl -u esusu-blockchain-listener -f
+journalctl -u esusu-round-tasks -f
+journalctl -u esusu-gas-monitor -f
+```
 
 ## Known local development caveat
 

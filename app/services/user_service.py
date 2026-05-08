@@ -1,8 +1,22 @@
 import logging
 from asyncpg import Pool
 from app.schemas.user import LinkPayoutMethodRequest
+from app.services.auth_service import normalise_phone_number
 
 logger = logging.getLogger(__name__)
+
+
+def _linked_response(message: str, row: dict) -> dict:
+    return {
+        "success": True,
+        "message": message,
+        "payout_method_type": row.get("payout_method_type"),
+        "momo_number": row.get("momo_number"),
+        "momo_provider": row.get("momo_provider"),
+        "bank_id": row.get("bank_id"),
+        "bank_account_name": row.get("bank_account_name"),
+        "bank_account_number": row.get("bank_account_number"),
+    }
 
 async def link_payout_method(pool: Pool, user_id: str, payload: LinkPayoutMethodRequest):
     """
@@ -11,6 +25,10 @@ async def link_payout_method(pool: Pool, user_id: str, payload: LinkPayoutMethod
     if payload.link_type == "momo":
         if not payload.momo_number or not payload.momo_provider:
             raise ValueError("momo_number and momo_provider are required for MoMo linking.")
+        if len(payload.momo_number) < 9:
+            raise ValueError("Enter a valid mobile money number.")
+
+        momo_number = normalise_phone_number(payload.momo_number)
         
         query = """
             UPDATE users 
@@ -22,13 +40,17 @@ async def link_payout_method(pool: Pool, user_id: str, payload: LinkPayoutMethod
                 bank_account_number = NULL,
                 updated_at = NOW()
             WHERE id = $3
+            RETURNING payout_method_type, momo_number, momo_provider,
+                      bank_id, bank_account_name, bank_account_number
         """
         async with pool.acquire() as conn:
-            await conn.execute(query, payload.momo_number, payload.momo_provider, user_id)
+            row = await conn.fetchrow(query, momo_number, payload.momo_provider, user_id)
             
     elif payload.link_type == "bank":
         if not payload.bank_id or not payload.bank_account_name or not payload.bank_account_number:
             raise ValueError("bank_id, bank_account_name, and bank_account_number are required for Bank linking.")
+        if len(payload.bank_account_number) < 6:
+            raise ValueError("Enter a valid bank account number.")
             
         query = """
             UPDATE users 
@@ -40,14 +62,19 @@ async def link_payout_method(pool: Pool, user_id: str, payload: LinkPayoutMethod
                 momo_provider = NULL,
                 updated_at = NOW()
             WHERE id = $4
+            RETURNING payout_method_type, momo_number, momo_provider,
+                      bank_id, bank_account_name, bank_account_number
         """
         async with pool.acquire() as conn:
-            await conn.execute(query, payload.bank_id, payload.bank_account_name, payload.bank_account_number, user_id)
+            row = await conn.fetchrow(query, payload.bank_id, payload.bank_account_name, payload.bank_account_number, user_id)
             
     else:
         raise ValueError("Invalid link_type provided.")
+
+    if not row:
+        raise ValueError("User not found.")
     
-    return {"success": True, "message": "Payout method linked successfully."}
+    return _linked_response("Payout method linked successfully.", dict(row))
 
 async def unlink_payout_method(pool: Pool, user_id: str):
     """
@@ -65,8 +92,10 @@ async def unlink_payout_method(pool: Pool, user_id: str):
         WHERE id = $1
     """
     async with pool.acquire() as conn:
-        await conn.execute(query, user_id)
+        result = await conn.execute(query, user_id)
         
+    if result == "UPDATE 0":
+        raise ValueError("User not found.")
         
     return {"success": True, "message": "Payout method unlinked successfully."}
 

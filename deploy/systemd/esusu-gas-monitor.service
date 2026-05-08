@@ -1,0 +1,16 @@
+[Unit]
+Description=eSusu gas wallet monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend
+EnvironmentFile=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend/.env
+Environment=ENABLE_BLOCKCHAIN_SYNC=true
+ExecStart=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend/env/bin/python -m app.tasks.gas_monitor
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

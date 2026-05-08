@@ -73,10 +73,24 @@ def build_transaction_pooler_target_from_direct(target: Target) -> Target | None
     return build_target("TRANSACTION_POOLER_CANDIDATE", alt_dsn)
 
 
+def build_pooler_6543_candidate(target: Target) -> Target | None:
+    if not target.host or "pooler.supabase.com" not in target.host or target.port != 5432:
+        return None
+
+    parsed = urlparse(target.dsn)
+    if parsed.port is None:
+        netloc = parsed.netloc.replace(f"@{target.host}", f"@{target.host}:6543")
+    else:
+        netloc = parsed.netloc.replace(f":{parsed.port}", ":6543")
+    return build_target("POOLER_6543_CANDIDATE", urlunparse(parsed._replace(netloc=netloc)))
+
+
 def infer_role(target: Target) -> str:
     host = target.host or ""
     if "pooler.supabase.com" in host and target.port == 5432:
         return "pooler_session"
+    if "pooler.supabase.com" in host and target.port == 6543:
+        return "pooler_transaction"
     if host.startswith("db.") and target.port == 6543:
         return "pooler_transaction"
     if host.startswith("db.") and target.port == 5432:
@@ -301,20 +315,23 @@ async def probe_target(target: Target, timeout: float) -> bool:
         success = False
         print(f"postgres_ssl_request: FAIL -> {type(exc).__name__}: {exc}")
 
+    transport_ok = True
+
     print("tls_handshake: running")
     try:
         result = await tls_handshake_probe(target.host, target.port, timeout)
         print(f"tls_handshake: OK -> {result}")
     except Exception as exc:
-        print(f"tls_handshake: FAIL -> {type(exc).__name__}: {exc}")
+        transport_ok = False
+        print(f"tls_handshake: INFO -> {type(exc).__name__}: {exc}")
 
     print("postgres_starttls: running")
     try:
         result = await starttls_postgres_probe(target.host, target.port, timeout)
         print(f"postgres_starttls: OK -> {result}")
     except Exception as exc:
-        success = False
-        print(f"postgres_starttls: FAIL -> {type(exc).__name__}: {exc}")
+        transport_ok = False
+        print(f"postgres_starttls: INFO -> {type(exc).__name__}: {exc}")
 
     print("asyncpg_connect: running")
     try:
@@ -329,6 +346,12 @@ async def probe_target(target: Target, timeout: float) -> bool:
     except Exception as exc:
         success = False
         print(f"asyncpg_connect: FAIL -> {type(exc).__name__}: {exc}")
+
+    if not transport_ok:
+        print(
+            "note: low-level TLS probes can fail even when asyncpg works, because "
+            "Supabase/Postgres uses a PostgreSQL-specific SSL negotiation and certificate handling path."
+        )
 
     print(f"result: {'PASS' if success else 'FAIL'}")
     return success
@@ -356,7 +379,11 @@ def parse_args() -> argparse.Namespace:
 def selected_targets(args: argparse.Namespace, settings: Settings) -> list[Target]:
     targets: list[Target] = []
     if args.target in {"pooled", "both"}:
-        targets.append(build_target("DATABASE_URL", settings.DATABASE_URL))
+        pooled = build_target("DATABASE_URL", settings.DATABASE_URL)
+        targets.append(pooled)
+        alt = build_pooler_6543_candidate(pooled)
+        if alt is not None:
+            targets.append(alt)
     if args.target in {"direct", "both"}:
         direct = build_target("DATABASE_DIRECT_URL", settings.DATABASE_DIRECT_URL)
         targets.append(direct)

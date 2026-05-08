@@ -245,8 +245,8 @@ The application is composed of eight main components:
 - Contribution reminders (72 hours, 24 hours, 2 hours before due)
 - Payment confirmation and on-chain recording
 - Missed payment detection
-- Late payment grace period (configurable per group, e.g. 48 hours)
-- Penalty application for missed payments after grace period
+- Fixed 24-hour payment window plus 12-hour grace period
+- 10% late penalty for returning defaulters after grace period
 
 ### 7.4 Payout System
 - Smart contract validates all contribution conditions before releasing payout
@@ -344,7 +344,7 @@ NOTE: Untill all memebers join the cycle dont start
 5. Member approves payment on their phone via USSD prompt or push notification
 6. If payment succeeds: recorded on Celo chain, member marked as paid for this round
 7. If payment fails: system retries and sends failure notification to member
-8. After grace period(24hrs after due date): missed payment triggers penalty logic, another 24 hours grace period is given before defaulter is flagged
+8. After the 24-hour payment window plus 12-hour grace period: missed payment triggers defaulter logic
 
 **Escrow and Payout:**
 1. When all members have paid (or grace period has passed and penalties applied): funds are validated
@@ -356,7 +356,7 @@ NOTE: Untill all memebers join the cycle dont start
 7. All group members receive notification of successful payout
 8. App dashboard updates to show payout has been made and who is next
 9. Payout order advances to next member
-10. If this was the last member: cycle is marked complete and group can restart or close
+10. If this was the last member: cycle is marked complete and the next cycle restarts automatically
 
 ---
 
@@ -385,17 +385,17 @@ There are two smart contracts:
 - One contract deployed per circle/group
 - Stores: member wallet addresses, payout order array, contribution amount, contribution deadline, round number, cycle status
 - Stores: contribution records (who paid, when, how much)
-- Stores: collateral balances for each member
+- Stores: emergency fund balances, guarantor debts, defaulter debts, and held payouts
 - Holds all cGHS in escrow until payout conditions are met
 - Contains all business logic: contribution validation, payout release, defaulter detection, penalty application
-- Emits events: ContributionReceived, PayoutReleased, DefaulterFlagged, CycleComplete, CycleRestarted
+- Emits events: ContributionReceived, PayoutReleased, DefaulterFlagged, DefaulterCleared, PayoutHeld, HeldPayoutReleased, CycleComplete, CycleRestarted
 - Can only be interacted with by verified member wallets and the eSusu backend
 
 ### Backend Interaction with Celo
 
 - The eSusu backend (FastAPI) connects to the Celo network via Forno (Celo's free public RPC) or Quicknode (premium, for production)
 - When a group is created on the app, the backend calls GroupFactory to deploy a new SusuGroup contract
-- When a contribution payment is confirmed by MoMo and on-ramped to cGHS via Kotani Pay, the backend calls the SusuGroup contract to record the contribution
+- When a contribution payment is confirmed and cGHS is available in the member's wallet, the member wallet approves the SusuGroup contract and calls `contribute()` on-chain. The backend watches the emitted events and updates the database.
 - The backend runs an event listener that watches all deployed SusuGroup contracts for emitted events
 - When a PayoutReleased event is detected, the backend triggers the Kotani Pay off-ramp to send GHS to the recipient's MoMo
 
@@ -403,9 +403,11 @@ There are two smart contracts:
 
 **Contribution Rules:**
 - Each member must send exactly the agreed contribution amount in cGHS
-- Contributions must arrive before the round deadline
-- Late contributions trigger a grace period timer
-- After grace period: member is flagged as defaulter for that round
+- Contributions become due after the configured round duration.
+- Members have 24 hours after the due time to pay.
+- After the 24-hour window, members get an additional 12-hour grace period.
+- After the grace period: unpaid members are flagged as defaulters for that round.
+- A returning defaulter must pay the current contribution plus a 10% late penalty before their defaulter flag is cleared. The penalty goes into the group emergency fund.
 
 **Payout Rules:**
 - Payout is only released when: all members have contributed OR grace period has passed and penalties applied
@@ -419,21 +421,23 @@ There are two smart contracts:
 - No collateral to slash — instead, the debt is recorded against the guarantor on-chain
 - When the guarantor's payout turn arrives: deduct up to 30% of their payout to cover the debt and send that amount to the emergency fund
 - If debt is larger than 30% of one payout: carry the remainder forward and deduct again on the guarantor's next payout turn in subsequent cycles
-- The defaulter's own payout is held until their debt is resolved or a group vote decides otherwise
+- The defaulter's own payout is held while their missed-contribution debt remains unresolved.
+- If the guarantor settles the defaulter's debt through payout deductions, the held defaulter payout is released to that guarantor.
 
 **Emergency Fund Rules:**
 - A separate balance is tracked inside the SusuGroup contract for the emergency fund
 - Seeded at cycle start from each member's initial emergency fund contribution
 - Receives deducted guarantor debt repayments automatically
-- Emergency fund withdrawal requests are initiated off-chain (backend) and require a 2/3 on-chain vote from members
+- Emergency fund withdrawal requests are initiated on-chain by the member and require a 2/3 on-chain vote from eligible members.
 - Once 2/3 threshold is met on-chain: contract releases the requested cGHS to the requesting member's wallet
 - The released amount is recorded as a debt against the requesting member — deducted from their payout when their turn comes
 
 **Cycle Completion:**
-- When every member in the payout order has received their payout once, the cycle is complete
+- When every member in the payout order has had a payout turn once, the cycle is complete
 - The contract emits a CycleComplete event
+- The contract automatically restarts the next cycle and emits CycleRestarted
 - Any remaining emergency fund balance carries over to the next cycle or is distributed equally if the group closes
-- The group can restart (new cycle) or close
+- The group can close through the close-group approval flow
 
 ---
 
@@ -460,10 +464,11 @@ This means Kotani Pay is the **only external financial integration** the backend
 2. Backend calls **Kotani Pay collection API** with: member's MoMo number, MoMo provider, and contribution amount
 3. Kotani Pay initiates the MoMo debit directly — member receives a USSD prompt or push notification on their phone and approves
 4. Kotani Pay confirms the GHS debit, mints the equivalent cGHS on Celo (1 GHS = 1 cGHS)
-5. Kotani Pay sends the cGHS directly to the SusuGroup smart contract address
-6. Smart contract records the contribution for that member for this round
-7. cGHS sits in escrow inside the smart contract
-8. Kotani Pay sends a webhook to the eSusu backend confirming the on-ramp is complete
+5. Kotani Pay/on-ramp flow makes cGHS available to the member wallet.
+6. Member wallet approves the SusuGroup contract to spend the contribution amount.
+7. Member wallet calls `contribute()` on the SusuGroup contract.
+8. Smart contract pulls cGHS into escrow and emits ContributionReceived.
+9. eSusu backend detects ContributionReceived via Web3.py and updates the app.
 
 ### Full Money Flow — Payout (Contract → cGHS → GHS)
 
@@ -483,7 +488,7 @@ This means Kotani Pay is the **only external financial integration** the backend
 - Kotani Pay collection + on-ramp fee: negotiate flat fee or percentage for volume pricing
 - Kotani Pay off-ramp fee: negotiate flat fee or percentage for volume pricing
 - **No separate MoMo provider fees** — Kotani Pay handles MoMo internally and their fee covers this
-- **Important:** All fees should be absorbed into the 1% platform fee charged to users — never deducted separately from contribution or payout amounts
+- **Important:** eSusu charges a transparent 1.5% transaction fee on each contribution debit. The smart contract receives only the clean contribution amount, and payouts are not charged a platform fee.
 
 ---
 
@@ -904,7 +909,6 @@ Users can send the following commands to the WhatsApp Business number:
 | missed_payment | A member claims another member has not paid when records show they should have |
 | incorrect_payout | A member claims they received the wrong amount |
 | fraud | A member claims fraudulent activity by another member or by the platform |
-| collateral_dispute | A member disputes a collateral deduction |
 | other | Any other issue not covered above |
 
 ### Resolution Process
@@ -927,7 +931,6 @@ Users can send the following commands to the WhatsApp Business number:
 **Possible Outcomes**
 - Contribution reversal (if payment was debited but not recorded)
 - Penalty applied to defaulting member
-- Collateral reallocation
 - Member removal from group
 - Trust score adjustment for both parties
 - Group dissolution in extreme cases
@@ -952,7 +955,7 @@ Users can send the following commands to the WhatsApp Business number:
 | Full cycle completed successfully | +10 |
 | Invited a member who completed a full cycle | +5 |
 | Dispute raised against you (confirmed) | -8 |
-| Default (collateral slashed) | -15 |
+| Defaulter penalty paid | -2 |
 | Account flagged for fraud | -50 |
 
 ### Score Usage
@@ -960,7 +963,7 @@ Users can send the following commands to the WhatsApp Business number:
 - Score is displayed on user profile as a visual badge (e.g. Bronze / Silver / Gold / Verified)
 - Groups can set a minimum trust score requirement for joining
 - Payout order in reputation-based groups is sorted highest score first
-- Platform may in future allow high-trust users to join groups without collateral requirement
+- Platform may allow high-trust users into larger groups or earlier payout positions
 
 ---
 
@@ -991,11 +994,12 @@ Use **Smile Identity** (also known as Smile ID) — Africa's leading KYC provide
 
 eSusu charges a transparent platform fee. The fee is not hidden — it is shown to users before they join a group.
 
-### Primary Revenue: Platform Fee on Payouts
+### Primary Revenue: Contribution Transaction Fee
 
-- Charge **1% of each payout amount** as a platform fee
-- Fee is deducted at the smart contract level before releasing cGHS to the recipient
-- Example: If a payout is ₵500, the platform takes ₵5 and the recipient receives ₵495
+- Charge **1.5% of each contribution payment** as a transaction fee
+- Fee is collected at the MoMo debit stage through Kotani Pay before cGHS reaches the smart contract
+- The smart contract receives only the clean contribution amount and releases payouts without a platform fee
+- Example: If a contribution is ₵100, the member is debited ₵101.50, ₵1.50 goes to the platform wallet, and ₵100 enters the group contract
 - This fee covers: Kotani Pay costs, Celo gas fees, infrastructure costs, and profit margin
 
 ### Secondary Revenue: Premium Group Features (Phase 2)
@@ -1159,7 +1163,7 @@ This section documents the important decisions made during planning and why they
 | Migrations | Supabase CLI (not Alembic) | Already using Supabase — native CLI migrations are simpler, track changes as versioned SQL files, and integrate directly with the Supabase dashboard. No benefit to running Alembic alongside. |
 | MoMo Bridge | Kotani Pay only (no separate MoMo provider APIs) | Kotani Pay handles MoMo collection (pull payments), cGHS minting, and off-ramp in one API. Integrating MTN, Telecel, and AirtelTigo separately is unnecessary and adds complexity. Kotani Pay abstracts all three internally. |
 | KYC Provider | Smile Identity | Only major KYC provider with native Ghana Card + NIA database verification. Already used by MTN Ghana and other fintechs. |
-| Platform Fee | 1% of payout | Small enough not to discourage use, large enough to be sustainable. Applied at contract level — transparent and automatic. |
+| Platform Fee | 1.5% of each contribution debit | Collected via Kotani Pay before cGHS reaches the contract. The contract receives clean contribution amounts and payouts have no platform fee. |
 | WhatsApp/Telegram | Companion channels, not primary UI | Susu involves complex financial decisions. Users need to SEE data visually (who paid, balances, positions). Chat-only is insufficient for trust-heavy finance. |
 | Regulation | Position as technology platform, not financial institution | Avoids need for BoG license in Phase 1. Kotani Pay holds the regulated money movement. eSusu is the logic and UX layer. |
 

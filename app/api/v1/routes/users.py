@@ -3,14 +3,37 @@ import logging
 import uuid
 import mimetypes
 
-from app.schemas.user import LinkPayoutMethodRequest, LinkPayoutMethodResponse, UnlinkPayoutMethodRequest, UpdateProfileRequest
-from app.services import user_service, auth_service
+from app.schemas.user import (
+    LinkPayoutMethodRequest,
+    LinkPayoutMethodResponse,
+    SendPayoutLinkOtpRequest,
+    UnlinkPayoutMethodRequest,
+    UpdateProfileRequest,
+)
+from app.schemas.reputation import TrustScoreResponse
+from app.services import user_service, auth_service, reputation_service
 from app.api.v1.routes.auth import get_supabase_admin
 from app.core.dependencies import get_current_user_payload
 from app.db.session import get_pool
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+@router.get("/me/trust-score", response_model=TrustScoreResponse, status_code=status.HTTP_200_OK)
+async def get_my_trust_score(user_payload: dict = Depends(get_current_user_payload)):
+    user_id = user_payload.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User ID not found")
+
+    try:
+        pool = await get_pool()
+        return await reputation_service.get_user_trust_score(pool, user_id)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except Exception as e:
+        logger.error("[get_my_trust_score] Unexpected error: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to fetch trust score.")
 
 @router.patch("/me/payout-method", response_model=LinkPayoutMethodResponse, status_code=status.HTTP_200_OK)
 async def update_payout_method(
@@ -26,6 +49,12 @@ async def update_payout_method(
 
     try:
         pool = await get_pool()
+        if payload.link_type == "momo":
+            if not payload.otp:
+                raise ValueError("OTP is required to link a mobile money number.")
+            supabase_admin = get_supabase_admin()
+            await auth_service.verify_otp_for_phone(pool, supabase_admin, user_id, payload.otp, payload.momo_number or "")
+
         result = await user_service.link_payout_method(pool, user_id, payload)
         return result
     except ValueError as e:
@@ -36,6 +65,32 @@ async def update_payout_method(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update payout method. Please try again later.",
         )
+
+@router.post("/me/payout-method/link/send-otp", status_code=status.HTTP_200_OK)
+async def send_payout_link_otp(
+    payload: SendPayoutLinkOtpRequest,
+    user_payload: dict = Depends(get_current_user_payload),
+):
+    """
+    Sends an OTP to the MoMo number being linked so the user proves ownership
+    before the payout method is saved.
+    """
+    user_id = user_payload.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User ID not found")
+
+    try:
+        pool = await get_pool()
+        result = await auth_service.issue_otp_to_phone(pool, user_id, payload.momo_number)
+        return {"success": True, "masked_phone": result["masked_phone"]}
+    except ValueError as e:
+        msg = str(e)
+        if msg.startswith("Please wait"):
+            raise HTTPException(status_code=429, detail=msg)
+        raise HTTPException(status_code=400, detail=msg)
+    except Exception as e:
+        logger.error("[send_payout_link_otp] Error: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to send OTP.")
 
 @router.post("/me/payout-method/send-otp", status_code=status.HTTP_200_OK)
 async def send_unlink_otp(user_payload: dict = Depends(get_current_user_payload)):

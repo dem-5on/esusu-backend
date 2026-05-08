@@ -16,3 +16,17 @@ class NotificationResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class NotificationPreferencesResponse(BaseModel):
+    whatsapp_enabled: bool
+    sms_enabled: bool
+    in_app_enabled: bool
+    whatsapp_available: bool = False
+    updated_at: Optional[datetime] = None
+
+
+class UpdateNotificationPreferencesRequest(BaseModel):
+    whatsapp_enabled: Optional[bool] = None
+    sms_enabled: Optional[bool] = None
+    in_app_enabled: Optional[bool] = None

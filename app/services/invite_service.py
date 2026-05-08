@@ -2,12 +2,47 @@ import logging
 import secrets
 from asyncpg import Pool
 from datetime import datetime, timedelta, timezone
+from app.core.config import settings
+from app.services import blockchain_service, wallet_service
 from app.services.notification_service import create_notification
 
 logger = logging.getLogger(__name__)
 
 MAX_INVITE_DEPTH = 3
 INVITE_EXPIRY_DAYS = 7
+
+
+def _blockchain_enabled() -> bool:
+    return bool(settings.ENABLE_BLOCKCHAIN_SYNC)
+
+
+async def _sync_member_added_on_chain(
+    pool: Pool,
+    group_id: str,
+    member_user_id: str,
+    guarantor_user_id: str,
+    invite_level: int,
+) -> None:
+    if not _blockchain_enabled():
+        return
+
+    async with pool.acquire() as conn:
+        group = await conn.fetchrow(
+            "SELECT smart_contract_address FROM groups WHERE id = $1",
+            group_id,
+        )
+    if not group or not group["smart_contract_address"]:
+        raise RuntimeError("Cannot add member on-chain before the group contract address is stored.")
+
+    member_wallet = await wallet_service.ensure_user_wallet(pool, member_user_id)
+    guarantor_wallet = await wallet_service.ensure_user_wallet(pool, guarantor_user_id)
+    service = blockchain_service.BlockchainService(pool=pool)
+    service.add_member(
+        group["smart_contract_address"],
+        member_wallet.address,
+        guarantor_wallet.address,
+        invite_level,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +200,9 @@ async def accept_invite(pool: Pool, token: str, user_id: str) -> dict:
             # Check the group is still forming and not full
             group = await conn.fetchrow(
                 """
-                SELECT admin_id, status, max_members FROM groups WHERE id = $1
+                SELECT admin_id, name, status, max_members, smart_contract_address
+                FROM groups
+                WHERE id = $1
                 """,
                 invite["group_id"],
             )
@@ -257,6 +294,15 @@ async def accept_invite(pool: Pool, token: str, user_id: str) -> dict:
                     }
                 )
 
+    if member_status == "active":
+        await _sync_member_added_on_chain(
+            pool,
+            str(invite["group_id"]),
+            user_id,
+            str(invite["inviter_id"]),
+            invite["invite_level"],
+        )
+
     result = {
         "group_id": str(invite["group_id"]),
         "invite_level": invite["invite_level"],
@@ -308,12 +354,24 @@ async def admin_review_member(
     async with pool.acquire() as conn:
         # Verify requester is the admin
         group = await conn.fetchrow(
-            "SELECT admin_id FROM groups WHERE id = $1", group_id
+            "SELECT admin_id, smart_contract_address FROM groups WHERE id = $1", group_id
         )
         if not group:
             raise ValueError("Group not found.")
         if str(group["admin_id"]) != admin_id:
             raise PermissionError("Only the group admin can approve members.")
+
+        member = await conn.fetchrow(
+            """
+            SELECT invited_by, invite_level
+            FROM group_members
+            WHERE group_id = $1 AND user_id = $2 AND status = 'pending_approval'
+            """,
+            group_id,
+            member_user_id,
+        )
+        if not member:
+            raise ValueError("No pending member found with that ID.")
 
         new_status = "active" if approve else "removed"
         result = await conn.execute(
@@ -329,6 +387,15 @@ async def admin_review_member(
 
     if result == "UPDATE 0":
         raise ValueError("No pending member found with that ID.")
+
+    if approve:
+        await _sync_member_added_on_chain(
+            pool,
+            group_id,
+            member_user_id,
+            str(member["invited_by"]),
+            member["invite_level"],
+        )
 
     action = "approved" if approve else "rejected"
     logger.info(

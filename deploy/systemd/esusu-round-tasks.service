@@ -1,0 +1,16 @@
+[Unit]
+Description=eSusu round close worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend
+EnvironmentFile=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend/.env
+Environment=ENABLE_BLOCKCHAIN_SYNC=true
+ExecStart=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend/env/bin/python -m app.tasks.round_tasks
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

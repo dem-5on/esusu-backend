@@ -1,7 +1,6 @@
 import sys
-from pathlib import Path
-
 import pytest
+from pathlib import Path
 from fastapi import Request, Response
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -70,6 +69,7 @@ async def test_login_sets_access_and_refresh_cookies(monkeypatch):
     set_cookies = header_values(response, b"set-cookie")
     assert any("access_token=access-123" in cookie for cookie in set_cookies)
     assert any("refresh_token=refresh-123" in cookie for cookie in set_cookies)
+    assert all("Max-Age=7200" in cookie for cookie in set_cookies)
 
 
 @pytest.mark.asyncio

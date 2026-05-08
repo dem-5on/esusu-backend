@@ -1,0 +1,15 @@
+[Unit]
+Description=eSusu FastAPI API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend
+EnvironmentFile=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend/.env
+ExecStart=/home/dae/Main/PERSONAL_PROJECTS/esusu/backend/env/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

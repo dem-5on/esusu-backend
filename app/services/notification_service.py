@@ -3,6 +3,72 @@ from asyncpg import Pool
 import json
 
 logger = logging.getLogger(__name__)
+WHATSAPP_NOTIFICATIONS_AVAILABLE = False
+
+
+def _preferences_response(row: dict) -> dict:
+    return {
+        "whatsapp_enabled": bool(row.get("whatsapp_enabled", False)),
+        "sms_enabled": bool(row.get("sms_enabled", True)),
+        "in_app_enabled": bool(row.get("in_app_enabled", True)),
+        "whatsapp_available": WHATSAPP_NOTIFICATIONS_AVAILABLE,
+        "updated_at": row.get("updated_at"),
+    }
+
+
+async def get_notification_preferences(pool: Pool, user_id: str) -> dict:
+    """Fetches or creates the user's notification preferences."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO notification_preferences (user_id)
+            VALUES ($1)
+            ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id
+            RETURNING whatsapp_enabled, sms_enabled, in_app_enabled, updated_at
+            """,
+            user_id,
+        )
+    return _preferences_response(dict(row))
+
+
+async def update_notification_preferences(
+    pool: Pool,
+    user_id: str,
+    *,
+    whatsapp_enabled: bool | None = None,
+    sms_enabled: bool | None = None,
+    in_app_enabled: bool | None = None,
+) -> dict:
+    """Updates any provided notification preference fields."""
+    if whatsapp_enabled is not None and not WHATSAPP_NOTIFICATIONS_AVAILABLE:
+        raise ValueError("WhatsApp notifications are not available yet.")
+
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO notification_preferences (
+                user_id, whatsapp_enabled, sms_enabled, in_app_enabled
+            )
+            VALUES (
+                $1,
+                COALESCE($2, false),
+                COALESCE($3, true),
+                COALESCE($4, true)
+            )
+            ON CONFLICT (user_id) DO UPDATE
+            SET whatsapp_enabled = COALESCE($2, notification_preferences.whatsapp_enabled),
+                sms_enabled = COALESCE($3, notification_preferences.sms_enabled),
+                in_app_enabled = COALESCE($4, notification_preferences.in_app_enabled),
+                updated_at = NOW()
+            RETURNING whatsapp_enabled, sms_enabled, in_app_enabled, updated_at
+            """,
+            user_id,
+            whatsapp_enabled,
+            sms_enabled,
+            in_app_enabled,
+        )
+
+    return _preferences_response(dict(row))
 
 async def create_notification(
     pool: Pool,
