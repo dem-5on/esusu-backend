@@ -19,6 +19,9 @@ class DisputeResponse(BaseModel):
     evidence_path: Optional[str]
     status: str
     resolution: Optional[str]
+    reviewed_by: Optional[UUID] = None
+    reviewed_by_name: Optional[str] = None
+    escalated_at: Optional[datetime] = None
     created_at: datetime
     resolved_at: Optional[datetime]
     
@@ -27,3 +30,12 @@ class DisputeResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class DisputeReviewRequest(BaseModel):
+    note: Optional[str] = Field(None, max_length=500)
+
+
+class DisputeResolveRequest(BaseModel):
+    resolution: str = Field(..., min_length=10, max_length=1000)
+    outcome: str = Field(..., description="Resolution outcome: resolved, dismissed, or escalated")
