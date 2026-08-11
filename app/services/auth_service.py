@@ -220,10 +220,11 @@ async def issue_otp_to_phone(db_pool, user_id: str, phone: str) -> dict:
     return {"masked_phone": mask_phone(normalised_phone)}
 
 
-async def verify_otp(db_pool, supabase_admin, user_id: str, otp_input: str) -> None:
+async def verify_otp(db_pool, user_id: str, otp_input: str) -> None:
     """
     Validate the submitted OTP against the stored value and expiry.
-    On success, clears the OTP and marks the Supabase user as confirmed.
+    On success, clears the OTP. Account/email confirmation is handled only by
+    Supabase Auth and is deliberately not coupled to this phone verification.
 
     Raises: ValueError with a human-readable message on any failure.
     """
@@ -252,13 +253,7 @@ async def verify_otp(db_pool, supabase_admin, user_id: str, otp_input: str) -> N
             user_id,
         )
 
-    # Confirm the user in Supabase Auth
-    supabase_admin.auth.admin.update_user_by_id(
-        user_id, {"email_confirm": True}
-    )
-
-
-async def verify_otp_for_phone(db_pool, supabase_admin, user_id: str, otp_input: str, phone: str) -> None:
+async def verify_otp_for_phone(db_pool, user_id: str, otp_input: str, phone: str) -> None:
     """
     Validate an OTP and ensure it was issued for the exact phone number being
     linked. This prevents a code sent to one number from authorizing another.
@@ -275,7 +270,7 @@ async def verify_otp_for_phone(db_pool, supabase_admin, user_id: str, otp_input:
     if row["otp_phone_number"] != normalised_phone:
         raise ValueError("Please request a new code for this mobile money number.")
 
-    await verify_otp(db_pool, supabase_admin, user_id, otp_input)
+    await verify_otp(db_pool, user_id, otp_input)
 
 
 # ---------------------------------------------------------------------------
@@ -283,40 +278,48 @@ async def verify_otp_for_phone(db_pool, supabase_admin, user_id: str, otp_input:
 # ---------------------------------------------------------------------------
 
 async def register_user(
+    supabase_anon,
     supabase_admin,
     db_pool,
     data: RegisterRequest,
 ) -> RegisterResponse:
     """
-    Create a Supabase Auth user (email + password) and insert a matching row
-    into public.users with the extra profile fields (phone, whatsapp, full_name).
+    Sign up a Supabase Auth user through the normal email-confirmation flow and
+    insert a matching public profile with the extra application fields.
 
     Returns a RegisterResponse with a confirmation message and the new user ID.
     Raises: ValueError on duplicate email; Exception on any other failure.
     """
     normalised_phone = normalise_phone_number(data.phone)
     normalised_whatsapp = normalise_phone_number(data.whatsapp)
+    normalised_email = str(data.email).strip().lower()
 
-    # 1. Check if the phone number is already registered
+    # Check application profiles first. Supabase deliberately obscures some
+    # duplicate-email sign-up responses to prevent account enumeration.
     async with db_pool.acquire() as conn:
+        existing_email = await conn.fetchval(
+            "SELECT id FROM users WHERE LOWER(email) = LOWER($1)", normalised_email
+        )
+        if existing_email:
+            raise ValueError("An account with this email already exists.")
+
         existing = await conn.fetchval(
             "SELECT id FROM users WHERE phone_number = $1", normalised_phone
         )
         if existing:
             raise ValueError("An account with this phone number already exists.")
 
-    # 2. Create the Supabase auth user via the admin client (service-role key).
-    #    Using admin so we can set email_confirm=False and avoid the Supabase
-    #    confirmation email — our own OTP flow handles that.
+    # Use the anon client so Supabase owns the standard confirmation-email flow.
     try:
-        response = supabase_admin.auth.admin.create_user({
-            "email": data.email,
+        response = supabase_anon.auth.sign_up({
+            "email": normalised_email,
             "password": data.password,
-            "email_confirm": False,
-            "user_metadata": {
-                "full_name": data.full_name,
-                "phone": data.phone,
-                "whatsapp": data.whatsapp,
+            "options": {
+                "data": {
+                    "full_name": data.full_name,
+                    "phone": normalised_phone,
+                    "whatsapp": normalised_whatsapp,
+                },
             },
         })
     except AuthApiError as exc:
@@ -327,34 +330,72 @@ async def register_user(
         # Pass the Supabase auth error message directly to the user
         raise ValueError(exc.message if hasattr(exc, "message") else str(exc))
 
+    if response.user is None:
+        raise ValueError("Account registration did not complete. Please try again.")
+
     user_id: str = response.user.id
 
-    # 3. Insert the public profile row.
-
-    async with db_pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO users (
-                id, full_name, email, phone_number, whatsapp_number
-            ) VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (id) DO NOTHING
-            """,
-            user_id,
-            data.full_name,
-            data.email,
-            normalised_phone,
-            normalised_whatsapp,
-        )
+    # A session at sign-up means Supabase email confirmation is disabled. Fail
+    # closed so a dashboard configuration change cannot silently admit an
+    # unverified account.
+    if getattr(response, "session", None) is not None:
+        try:
+            supabase_admin.auth.admin.delete_user(user_id)
+        except Exception as cleanup_exc:
+            logging.getLogger(__name__).error(
+                "[register_user] Failed to remove unverified auth user %s: %s",
+                user_id,
+                cleanup_exc,
+                exc_info=True,
+            )
+        raise RuntimeError("Supabase email confirmation must be enabled.")
 
     try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO users (
+                    id, full_name, email, phone_number, whatsapp_number
+                ) VALUES ($1, $2, $3, $4, $5)
+                """,
+                user_id,
+                data.full_name,
+                normalised_email,
+                normalised_phone,
+                normalised_whatsapp,
+            )
+
         await wallet_service.ensure_user_wallet(db_pool, user_id)
     except Exception as exc:
         logging.getLogger(__name__).error(
-            "[register_user] Wallet provisioning failed for user %s: %s",
+            "[register_user] Profile provisioning failed for user %s: %s",
             user_id,
             exc,
             exc_info=True,
         )
+
+        # Compensate for the cross-system partial registration. Deleting the
+        # public profile first also removes dependent rows where DB cascades are
+        # configured; deleting the auth user prevents a stranded login.
+        try:
+            async with db_pool.acquire() as conn:
+                await conn.execute("DELETE FROM users WHERE id = $1", user_id)
+        except Exception as cleanup_exc:
+            logging.getLogger(__name__).error(
+                "[register_user] Failed to clean up profile %s: %s",
+                user_id,
+                cleanup_exc,
+                exc_info=True,
+            )
+        try:
+            supabase_admin.auth.admin.delete_user(user_id)
+        except Exception as cleanup_exc:
+            logging.getLogger(__name__).error(
+                "[register_user] Failed to clean up auth user %s: %s",
+                user_id,
+                cleanup_exc,
+                exc_info=True,
+            )
         raise
 
     return RegisterResponse(

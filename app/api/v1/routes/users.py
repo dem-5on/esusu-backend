@@ -52,8 +52,9 @@ async def update_payout_method(
         if payload.link_type == "momo":
             if not payload.otp:
                 raise ValueError("OTP is required to link a mobile money number.")
-            supabase_admin = get_supabase_admin()
-            await auth_service.verify_otp_for_phone(pool, supabase_admin, user_id, payload.otp, payload.momo_number or "")
+            await auth_service.verify_otp_for_phone(
+                pool, user_id, payload.otp, payload.momo_number or ""
+            )
 
         result = await user_service.link_payout_method(pool, user_id, payload)
         return result
@@ -128,10 +129,8 @@ async def remove_payout_method(
         
     try:
         pool = await get_pool()
-        supabase_admin = get_supabase_admin()
-        
         # Verify OTP first
-        await auth_service.verify_otp(pool, supabase_admin, user_id, payload.otp)
+        await auth_service.verify_otp(pool, user_id, payload.otp)
         
         # Unlink the account
         result = await user_service.unlink_payout_method(pool, user_id)
@@ -181,7 +180,7 @@ async def update_user_profile(
         supabase_admin = get_supabase_admin()
         
         # Verify OTP first
-        await auth_service.verify_otp(pool, supabase_admin, user_id, payload.otp)
+        await auth_service.verify_otp(pool, user_id, payload.otp)
         
         # Update the profile
         result = await user_service.update_profile(pool, supabase_admin, user_id, payload.model_dump())

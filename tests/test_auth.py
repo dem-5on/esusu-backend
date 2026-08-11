@@ -1,14 +1,37 @@
 import sys
 import pytest
+import jwt
+import httpx
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from fastapi import Request, Response
+from fastapi import FastAPI, Request, Response
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.api.v1.routes import auth as auth_routes
 from app.core import dependencies as auth_dependencies
+from app.core.config import settings
 from app.core.security import TokenExpiredError
 from app.schemas.auth import AuthUser, LoginRequest, SessionRequest
+
+
+def make_auth_app() -> FastAPI:
+    app = FastAPI()
+    app.include_router(auth_routes.router, prefix="/api/v1/auth")
+    return app
+
+
+def make_access_token(*, user_id: str = "user-1", email: str = "verified@example.com") -> str:
+    return jwt.encode(
+        {
+            "sub": user_id,
+            "email": email,
+            "aud": "authenticated",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+        },
+        settings.SUPABASE_JWT_SECRET,
+        algorithm="HS256",
+    )
 
 
 def make_request(*, method: str = "POST", path: str = "/", cookies: dict[str, str] | None = None) -> Request:
@@ -38,6 +61,19 @@ def header_values(response: Response, header_name: bytes) -> list[str]:
         for key, value in response.raw_headers
         if key == header_name
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["send-otp", "verify-otp"])
+async def test_public_user_id_otp_routes_are_not_exposed(path):
+    transport = httpx.ASGITransport(app=make_auth_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            f"/api/v1/auth/{path}",
+            json={"user_id": "someone-elses-id", "otp": "123456"},
+        )
+
+    assert response.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -137,3 +173,131 @@ async def test_dependency_refreshes_expired_access_token(monkeypatch):
     set_cookies = header_values(response, b"set-cookie")
     assert any("access_token=fresh-access" in cookie for cookie in set_cookies)
     assert any("refresh_token=fresh-refresh" in cookie for cookie in set_cookies)
+
+
+@pytest.mark.asyncio
+async def test_google_profile_check_rejects_unauthenticated_requests(monkeypatch):
+    async def fake_get_pool():
+        return object()
+
+    async def fake_check_google_profile(_pool, _user_id):
+        return {"id": "user-1", "full_name": "Test User"}
+
+    monkeypatch.setattr(auth_routes, "get_pool", fake_get_pool)
+    monkeypatch.setattr(auth_routes.auth_service, "check_google_profile", fake_check_google_profile)
+
+    transport = httpx.ASGITransport(app=make_auth_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/auth/google/check-profile?user_id=user-1")
+
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_google_profile_check_is_bound_to_authenticated_subject(monkeypatch):
+    requested_user_ids: list[str] = []
+
+    async def fake_get_pool():
+        return object()
+
+    async def fake_check_google_profile(_pool, user_id):
+        requested_user_ids.append(user_id)
+        return {"id": user_id, "full_name": "Test User"}
+
+    monkeypatch.setattr(auth_routes, "get_pool", fake_get_pool)
+    monkeypatch.setattr(auth_routes.auth_service, "check_google_profile", fake_check_google_profile)
+    headers = {"Authorization": f"Bearer {make_access_token()}"}
+    transport = httpx.ASGITransport(app=make_auth_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        own_response = await client.get(
+            "/api/v1/auth/google/check-profile?user_id=user-1",
+            headers=headers,
+        )
+        other_response = await client.get(
+            "/api/v1/auth/google/check-profile?user_id=user-2",
+            headers=headers,
+        )
+
+    assert own_response.status_code == 200
+    assert own_response.json()["user"]["id"] == "user-1"
+    assert other_response.status_code == 403
+    assert requested_user_ids == ["user-1"]
+
+
+@pytest.mark.asyncio
+async def test_google_profile_completion_rejects_unauthenticated_requests(monkeypatch):
+    async def fake_get_pool():
+        return object()
+
+    async def fake_complete_google_profile(*_args, **_kwargs):
+        return {
+            "id": "user-1",
+            "email": "verified@example.com",
+            "full_name": "Test User",
+            "phone": "233501234567",
+        }
+
+    monkeypatch.setattr(auth_routes, "get_pool", fake_get_pool)
+    monkeypatch.setattr(auth_routes.auth_service, "complete_google_profile", fake_complete_google_profile)
+
+    transport = httpx.ASGITransport(app=make_auth_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/auth/google/complete-profile",
+            json={
+                "user_id": "user-1",
+                "full_name": "Test User",
+                "phone": "0501234567",
+                "whatsapp": "0501234567",
+                "email": "attacker@example.com",
+            },
+        )
+
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_google_profile_completion_uses_verified_identity(monkeypatch):
+    captured: dict = {}
+
+    async def fake_get_pool():
+        return object()
+
+    async def fake_complete_google_profile(_pool, **kwargs):
+        captured.update(kwargs)
+        return {
+            "id": kwargs["user_id"],
+            "email": kwargs["email"],
+            "full_name": kwargs["full_name"],
+            "phone": kwargs["phone"],
+        }
+
+    monkeypatch.setattr(auth_routes, "get_pool", fake_get_pool)
+    monkeypatch.setattr(auth_routes.auth_service, "complete_google_profile", fake_complete_google_profile)
+    headers = {"Authorization": f"Bearer {make_access_token()}"}
+    body = {
+        "user_id": "user-1",
+        "full_name": "Test User",
+        "phone": "0501234567",
+        "whatsapp": "0501234567",
+        "email": "attacker@example.com",
+    }
+
+    transport = httpx.ASGITransport(app=make_auth_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        own_response = await client.post(
+            "/api/v1/auth/google/complete-profile",
+            headers=headers,
+            json=body,
+        )
+        other_response = await client.post(
+            "/api/v1/auth/google/complete-profile",
+            headers=headers,
+            json={**body, "user_id": "user-2"},
+        )
+
+    assert own_response.status_code == 201
+    assert own_response.json()["user"]["email"] == "verified@example.com"
+    assert captured["user_id"] == "user-1"
+    assert captured["email"] == "verified@example.com"
+    assert other_response.status_code == 403

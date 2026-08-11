@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,10 +30,12 @@ class FakePool:
 
 
 class FakeConnection:
-    def __init__(self, row=None, execute_result="UPDATE 1"):
+    def __init__(self, row=None, execute_result="UPDATE 1", fetchval_results=None):
         self.row = row
         self.execute_result = execute_result
+        self.fetchval_results = list(fetchval_results or [])
         self.fetchrow_calls = []
+        self.fetchval_calls = []
         self.execute_calls = []
 
     async def fetchrow(self, query: str, *args):
@@ -42,6 +45,12 @@ class FakeConnection:
     async def execute(self, query: str, *args):
         self.execute_calls.append((query, args))
         return self.execute_result
+
+    async def fetchval(self, query: str, *args):
+        self.fetchval_calls.append((query, args))
+        if self.fetchval_results:
+            return self.fetchval_results.pop(0)
+        return None
 
 
 class SequenceFakeConnection(FakeConnection):
@@ -60,10 +69,25 @@ class FakeSupabaseAdmin:
     def __init__(self):
         self.auth = self
         self.admin = self
-        self.updates = []
+        self.deleted_users = []
 
-    def update_user_by_id(self, user_id: str, payload: dict):
-        self.updates.append((user_id, payload))
+    def delete_user(self, user_id: str):
+        self.deleted_users.append(user_id)
+
+
+class FakeSupabaseAnon:
+    def __init__(self, user_id: str = "user-1", session=None):
+        self.auth = self
+        self.user_id = user_id
+        self.session = session
+        self.sign_up_calls = []
+
+    def sign_up(self, payload: dict):
+        self.sign_up_calls.append(payload)
+        return SimpleNamespace(
+            user=SimpleNamespace(id=self.user_id),
+            session=self.session,
+        )
 
 
 @pytest.mark.asyncio
@@ -192,18 +216,14 @@ async def test_verify_otp_for_phone_requires_matching_target_phone():
             "otp_expires_at": auth_service.datetime.now(auth_service.timezone.utc) + auth_service.timedelta(minutes=5),
         },
     ])
-    supabase_admin = FakeSupabaseAdmin()
-
     await auth_service.verify_otp_for_phone(
         FakePool(conn),
-        supabase_admin,
         "user-1",
         "123456",
         "055 123 4567",
     )
 
     assert conn.execute_calls[0][1] == ("user-1",)
-    assert supabase_admin.updates == [("user-1", {"email_confirm": True})]
 
 
 @pytest.mark.asyncio
@@ -213,8 +233,92 @@ async def test_verify_otp_for_phone_rejects_different_target_phone():
     with pytest.raises(ValueError, match="request a new code"):
         await auth_service.verify_otp_for_phone(
             FakePool(conn),
-            FakeSupabaseAdmin(),
             "user-1",
             "123456",
             "055 765 4321",
         )
+
+
+@pytest.mark.asyncio
+async def test_register_user_uses_supabase_email_confirmation_flow(monkeypatch):
+    conn = FakeConnection(fetchval_results=[None, None])
+    supabase_anon = FakeSupabaseAnon()
+    supabase_admin = FakeSupabaseAdmin()
+    wallet_users = []
+
+    async def fake_ensure_wallet(_pool, user_id: str):
+        wallet_users.append(user_id)
+
+    monkeypatch.setattr(auth_service.wallet_service, "ensure_user_wallet", fake_ensure_wallet)
+
+    result = await auth_service.register_user(
+        supabase_anon,
+        supabase_admin,
+        FakePool(conn),
+        auth_service.RegisterRequest(
+            full_name="Ama Mensah",
+            email="AMA@example.com",
+            phone="055 123 4567",
+            whatsapp="055 123 4567",
+            password="strong-password",
+        ),
+    )
+
+    assert result.user_id == "user-1"
+    assert result.message == "Account created. Please verify your email to continue."
+    assert wallet_users == ["user-1"]
+    assert supabase_admin.deleted_users == []
+    assert supabase_anon.sign_up_calls == [
+        {
+            "email": "ama@example.com",
+            "password": "strong-password",
+            "options": {
+                "data": {
+                    "full_name": "Ama Mensah",
+                    "phone": "233551234567",
+                    "whatsapp": "233551234567",
+                }
+            },
+        }
+    ]
+    insert_query, insert_args = conn.execute_calls[0]
+    assert "INSERT INTO users" in insert_query
+    assert insert_args == (
+        "user-1",
+        "Ama Mensah",
+        "ama@example.com",
+        "233551234567",
+        "233551234567",
+    )
+
+
+@pytest.mark.asyncio
+async def test_register_user_fails_closed_when_email_confirmation_is_disabled(monkeypatch):
+    conn = FakeConnection(fetchval_results=[None, None])
+    supabase_admin = FakeSupabaseAdmin()
+
+    async def fail_if_wallet_is_created(*_args):
+        raise AssertionError("Wallet must not be created for an unverified account")
+
+    monkeypatch.setattr(
+        auth_service.wallet_service,
+        "ensure_user_wallet",
+        fail_if_wallet_is_created,
+    )
+
+    with pytest.raises(RuntimeError, match="email confirmation must be enabled"):
+        await auth_service.register_user(
+            FakeSupabaseAnon(session=object()),
+            supabase_admin,
+            FakePool(conn),
+            auth_service.RegisterRequest(
+                full_name="Ama Mensah",
+                email="ama@example.com",
+                phone="055 123 4567",
+                whatsapp="055 123 4567",
+                password="strong-password",
+            ),
+        )
+
+    assert supabase_admin.deleted_users == ["user-1"]
+    assert conn.execute_calls == []

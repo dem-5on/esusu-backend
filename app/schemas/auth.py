@@ -44,28 +44,6 @@ class SessionRequest(BaseModel):
     refresh_token: Optional[str] = None
 
 # ---------------------------------------------------------------------------
-# OTP
-# ---------------------------------------------------------------------------
-
-class SendOTPRequest(BaseModel):
-    user_id: str
-
-
-class SendOTPResponse(BaseModel):
-    success: bool
-    masked_phone: str
-
-
-class VerifyOTPRequest(BaseModel):
-    user_id: str
-    otp: str
-
-
-class VerifyOTPResponse(BaseModel):
-    success: bool
-
-
-# ---------------------------------------------------------------------------
 # Supabase WhatsApp Webhook
 # ---------------------------------------------------------------------------
 

@@ -12,8 +12,6 @@ from app.services import kyc_service
 from app.schemas.auth import (
     RegisterRequest, RegisterResponse,
     LoginRequest, LoginResponse,
-    SendOTPRequest, SendOTPResponse,
-    VerifyOTPRequest, VerifyOTPResponse,
     SupabaseSmsWebhookPayload,
     CompleteGoogleProfileRequest, CompleteGoogleProfileResponse,
     CheckGoogleProfileResponse,
@@ -76,8 +74,11 @@ def get_supabase_anon() -> Client:
 async def register(request: Request, body: RegisterRequest):
     try:
         pool = await get_pool()
+        supabase_anon = get_supabase_anon()
         supabase_admin = get_supabase_admin()
-        result = await auth_service.register_user(supabase_admin, pool, body)
+        result = await auth_service.register_user(
+            supabase_anon, supabase_admin, pool, body
+        )
         return result
     except ValueError as e:
         # User-facing errors (e.g. duplicate email) — safe to show
@@ -115,45 +116,6 @@ async def login(request: Request, body: LoginRequest, response: Response):
 
 
 # ---------------------------------------------------------------------------
-# OTP Endpoints
-# ---------------------------------------------------------------------------
-
-@router.post("/send-otp", response_model=SendOTPResponse)
-@limiter.limit("5/minute")
-async def send_otp(request: Request, body: SendOTPRequest):
-    try:
-        pool = await get_pool()
-        result = await auth_service.issue_otp(pool, body.user_id)
-        return SendOTPResponse(success=True, masked_phone=result["masked_phone"])
-    except ValueError as e:
-        msg = str(e)
-        if msg.startswith("Please wait"):
-            raise HTTPException(status_code=429, detail=msg)
-        raise HTTPException(status_code=404, detail=msg)
-    except httpx.HTTPError as e:
-        logger.error("[send-otp] SMS delivery failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=502, detail="Failed to deliver OTP. Please try again.")
-    except Exception as e:
-        logger.error("[send-otp] Unexpected error: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Something went wrong. Please try again later.")
-
-
-@router.post("/verify-otp", response_model=VerifyOTPResponse)
-@limiter.limit("5/minute")
-async def verify_otp(request: Request, body: VerifyOTPRequest):
-    try:
-        pool = await get_pool()
-        supabase_admin = get_supabase_admin()
-        await auth_service.verify_otp(pool, supabase_admin, body.user_id, body.otp)
-        return VerifyOTPResponse(success=True)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.error("[verify-otp] Unexpected error: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail="Something went wrong. Please try again later.")
-
-
-# ---------------------------------------------------------------------------
 # Supabase Webhook
 # ---------------------------------------------------------------------------
 
@@ -180,16 +142,25 @@ async def whatsapp_otp_webhook(
 # ---------------------------------------------------------------------------
 
 @router.get("/google/check-profile")
-async def google_check_profile(user_id: str):
+async def google_check_profile(
+    user_id: str,
+    user_payload: dict = Depends(get_current_user_payload),
+):
     """
     Called by the OAuth callback page immediately after the code exchange.
     Returns whether a public.users profile row exists for the given Supabase
     user ID so the frontend can route the user to the dashboard or the
     complete-profile form.
     """
+    authenticated_user_id = user_payload.get("sub")
+    if not authenticated_user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User ID not found in token")
+    if authenticated_user_id != user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot access another user's profile.")
+
     try:
         pool = await get_pool()
-        profile = await auth_service.check_google_profile(pool, user_id)
+        profile = await auth_service.check_google_profile(pool, authenticated_user_id)
         if profile:
             return {
                 "has_profile": True,
@@ -206,21 +177,37 @@ async def google_check_profile(user_id: str):
     response_model=CompleteGoogleProfileResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def google_complete_profile(body: CompleteGoogleProfileRequest):
+async def google_complete_profile(
+    body: CompleteGoogleProfileRequest,
+    user_payload: dict = Depends(get_current_user_payload),
+):
     """
     Upserts the public.users profile for a new Google OAuth user.
     Called once from the /complete-profile page after the user provides
     their phone and WhatsApp number.
     """
+    authenticated_user_id = user_payload.get("sub")
+    if not authenticated_user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User ID not found in token")
+    if authenticated_user_id != body.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot update another user's profile.")
+
+    verified_email = user_payload.get("email")
+    if not verified_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Authenticated account has no verified email.",
+        )
+
     try:
         pool = await get_pool()
         user_data = await auth_service.complete_google_profile(
             pool,
-            user_id=body.user_id,
+            user_id=authenticated_user_id,
             full_name=body.full_name,
             phone=body.phone,
             whatsapp=body.whatsapp,
-            email=body.email,
+            email=verified_email,
         )
         return CompleteGoogleProfileResponse(
             success=True,
